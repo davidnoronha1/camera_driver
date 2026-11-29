@@ -18,6 +18,7 @@ std::string targetCapsSuffix(PixelFormat target) {
     switch (target) {
         case PixelFormat::I420: return " ! video/x-raw,format=I420";
         case PixelFormat::NV12: return " ! video/x-raw,format=NV12";
+        case PixelFormat::RGBA: return " ! video/x-raw,format=RGBA";
         case PixelFormat::RGB:  return " ! video/x-raw,format=RGB";
         case PixelFormat::BGR:  return " ! video/x-raw,format=BGR";
         case PixelFormat::YUYV: return " ! video/x-raw,format=YUY2";
@@ -41,27 +42,23 @@ AutoVideoConverterElement::AutoVideoConverterElement(PixelFormat target)
         std::string prefix = isBayer(ctx.upstream_caps.format) ? "bayer2rgb ! " : "";
         seg.gst_string = prefix + "videoconvert" + targetCapsSuffix(self->target_);
 
-        if (self->target_ != PixelFormat::Unknown) {
-            seg.output_caps.format = self->target_;
-        } else {
-            seg.output_caps.format = (ctx.upstream_caps.format != PixelFormat::Unknown)
-                ? ctx.upstream_caps.format : PixelFormat::YUYV;
-        }
+        seg.output_caps = ctx.upstream_caps;
+        seg.output_caps.format = self->target_;
+        seg.output_caps.is_any = self->target_ == PixelFormat::Unknown;
+        seg.output_caps.is_nvmm = false;
         return seg;
     };
     *static_cast<UnresolvedSegment*>(this) = UnresolvedSegment(name_, std::move(resolver));
-}
-
-void AutoVideoConverterElement::setup(Pipeline* /*parent*/) {
-    LockFreeLogger::getInstance().warn("auto_conv",
-        fmt::format("[{}] Explicit conversion element active — adds latency. "
-            "Consider using OptimizedConverter to avoid this.", name_));
 }
 
 } // namespace camera_driver
 
 REGISTER_PIPELINE_ELEMENT(AutoVideoConverterElement, [](const YAML::Node& cfg) {
     camera_driver::PixelFormat t = camera_driver::PixelFormat::Unknown;
-    if (cfg["target"]) t = camera_driver::pixelFormatFromString(cfg["target"].as<std::string>());
+    if (cfg["target"]) {
+        t = camera_driver::pixelFormatFromString(cfg["target"].as<std::string>());
+        if (camera_driver::targetCapsSuffix(t).empty())
+            throw std::invalid_argument("AutoVideoConverterElement: target must be RGB, BGR, RGBA, NV12, I420, or YUYV");
+    }
     return std::make_shared<camera_driver::AutoVideoConverterElement>(t);
 });

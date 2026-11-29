@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../pipeline/pipeline_element.hpp"
-#include <cuda.h>
+#include "cuda_frame.hpp"
 #include <functional>
 #include <gst/app/gstappsink.h>
 #include <memory>
@@ -10,34 +10,7 @@
 
 namespace camera_driver {
 
-// One GPU-resident image plane. Valid only for the duration of the
-// CudaCallback invocation — the same device memory is reused next frame.
-//
-// Two mutually exclusive representations, distinguished by `array`:
-//   - Linear (array == nullptr): `ptr` is a flat device pointer with row
-//     pitch `pitch`, addressable directly (cuMemcpy2D, kernel args, etc.).
-//     This is what dGPU buffers (NVBUF_MEM_CUDA_DEVICE/UNIFIED, GstCuda) use.
-//   - CUDA array/texture (array != nullptr): `ptr`/`pitch` are unset. This is
-//     what Jetson block-linear NVMM buffers (NVBUF_MEM_SURFACE_ARRAY, mapped
-//     via EGL/cuGraphics interop) use — the data isn't flat device memory,
-//     so you must bind it with cuTexObjectCreate/cuSurfObjectCreate.
-struct CudaPlane {
-    CUdeviceptr ptr    = 0;
-    size_t      pitch  = 0;       // bytes per row, including any padding
-    CUarray     array  = nullptr; // set instead of ptr/pitch for block-linear planes
-    int         width  = 0;       // valid bytes per row (<= pitch); pixel width if array
-    int         height = 0;       // rows
-};
-
-struct CudaFrame {
-    std::vector<CudaPlane> planes; // e.g. NV12: [Y, UV]
-    int         width  = 0;
-    int         height = 0;
-    PixelFormat format = PixelFormat::Unknown;
-    int         gpu_id = 0;
-};
-
-// NvCUDAPublisher — like CustomPublisher, but hands the callback GPU memory
+// NvCUDACallback — like CustomPublisher, but hands the callback GPU memory
 // instead of a host-side buffer/cv::Mat. Accepts buffers backed by either:
 //   - NVIDIA NVMM memory (video/x-raw(memory:NVMM), DeepStream/Jetson
 //     NvBufSurface — produced by nvvidconv/nvv4l2*/nvunixfdsrc/etc.), or
@@ -49,15 +22,17 @@ struct CudaFrame {
 // exposed via EGL/cuGraphics interop as CUDA arrays (see CudaPlane). A
 // NvBufSurfTransform copy is used only as a fallback when neither applies.
 // Requires CAMERA_DRIVER_WITH_CUDA.
-class NvCUDAPublisher : public PipelineElement {
+class NvCUDACallback : public PipelineElement {
 public:
     // Invoked synchronously on the GStreamer streaming thread — do not block,
     // and do not retain the device pointers past the call (they are reused
     // for the next frame). Copy out via cuMemcpy if you need to keep them.
     using CudaCallback = std::function<void(const CudaFrame&)>;
 
-    explicit NvCUDAPublisher(int gpu_id = 0);
-    ~NvCUDAPublisher() override;
+    explicit NvCUDACallback(int gpu_id = 0);
+    // A writable CUDAMemory stage. Finish GPU work before the callback returns.
+    static std::shared_ptr<NvCUDACallback> inPlace(CudaCallback callback, int gpu_id = 0);
+    ~NvCUDACallback() override;
 
     // Must be called before Pipeline::build().
     void setCallback(CudaCallback cb);
@@ -65,7 +40,7 @@ public:
     void setup(Pipeline* parent) override;
     void bringdown(Pipeline* parent) override;
 
-    bool isSink() const override { return true; }
+    bool isSink() const override { return !in_place_; }
     std::string gstString() const override { return gst_string_; }
 
     std::vector<PixelFormat> preferredInputFormats() const override {
@@ -76,6 +51,10 @@ public:
     }
 
 private:
+    bool in_place_ = false;
+    GstPad* probe_pad_ = nullptr;
+    gulong probe_id_ = 0;
+    static GstPadProbeReturn onBuffer(GstPad*, GstPadProbeInfo*, gpointer);
     int          gpu_id_;
     std::string  gst_string_;
     CudaCallback callback_;
@@ -89,8 +68,8 @@ private:
     std::unique_ptr<NvmmConverter> nvmm_;
 
     static GstFlowReturn onNewSample(GstAppSink* sink, gpointer data);
-    void handleNvmmBuffer(GstBuffer* buf);
-    void handleCudaMemoryBuffer(GstBuffer* buf, GstCaps* caps);
+    void handleNvmmBuffer(GstBuffer* buf, PixelFormat format);
+    bool handleCudaMemoryBuffer(GstBuffer* buf, GstCaps* caps, GstMapFlags access);
 
     // Jetson block-linear (NVBUF_MEM_SURFACE_ARRAY) path: maps surfaceList[0]
     // of `in_surf` (an NvBufSurface*, passed as void* to keep DeepStream's
@@ -98,7 +77,7 @@ private:
     // invokes callback_ with CUDA-array planes, no copy. Returns false
     // (no-op otherwise) if interop isn't available/fails, so the caller can
     // fall back to NvBufSurfTransform. No-op stub on non-aarch64 builds.
-    bool handleSurfaceArrayBuffer(void* in_surf);
+    bool handleSurfaceArrayBuffer(void* in_surf, PixelFormat format);
 };
 
 } // namespace camera_driver

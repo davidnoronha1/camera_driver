@@ -1,6 +1,6 @@
 # CPU-only build: plain Ubuntu base, no DeepStream/CUDA. Use this when no
-# NVIDIA GPU is present — OptimizedConverter falls back to x264enc/qsvh264enc
-# and NvCUDAPublisher/InferServerElement stay disabled.
+# NVIDIA GPU is present — OVideoResizeConvert falls back to x264enc/qsvh264enc
+# and NvCUDACallback/InferServerElement stay disabled.
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -30,11 +30,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # to kmssink, which fails with "drmModeSetPlane: Permission denied" when
     # an Xorg session already holds DRM master.
     gstreamer1.0-x \
-    # fmt + yaml-cpp + mcap's lz4/zstd deps
+    # fmt + yaml-cpp
     libfmt-dev \
     libyaml-cpp-dev \
-    liblz4-dev \
-    libzstd-dev \
     # V4L2 userspace tools (v4l2-ctl, v4l2-compliance)
     v4l-utils \
     # X11 client libs for DisplayPublisher (fpsdisplaysink)

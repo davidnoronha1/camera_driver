@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.18)
+project(camera_driver_frame_example LANGUAGES CXX)
+include(../cmake/CameraDriverFramePlugin.cmake)
+find_package(OpenCV REQUIRED COMPONENTS core)
+camera_driver_add_frame_plugin(FlipHorizontal flip_horizontal.cpp)
+target_link_libraries(FlipHorizontal PRIVATE opencv_core)

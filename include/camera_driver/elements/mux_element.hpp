@@ -23,6 +23,7 @@ public:
     void buildBranches(const PipelineContext& ctx);
 
     void setup(Pipeline* parent) override;
+    void bringdown(Pipeline* parent) override;
     bool isMux() const override { return true; }
     std::string gstString() const override { return gst_string_; }
 
@@ -33,6 +34,7 @@ public:
 
 private:
     std::vector<std::vector<std::shared_ptr<PipelineElement>>> branches_;
+    std::vector<PipelineElement*> configured_;
     std::string gst_string_;
 };
 

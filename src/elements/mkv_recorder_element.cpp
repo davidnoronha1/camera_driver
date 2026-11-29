@@ -4,8 +4,7 @@
 #include "camera_driver/pipeline/pipeline.hpp"
 #include <atomic>
 #include <fmt/format.h>
-#include <fstream>
-#include <sstream>
+#include "camera_driver/metadata/metadata_io.hpp"
 #include <stdexcept>
 
 namespace camera_driver {
@@ -17,6 +16,7 @@ static std::atomic<int> g_mkv_id{0};
 MkvRecorderElement::MkvRecorderElement(std::string location)
     : UnresolvedSegment("mkv_recorder_" + std::to_string(g_mkv_id++), {}, {
           PixelFormat::H264,
+          PixelFormat::MJPEG,
           PixelFormat::I420,
           PixelFormat::NV12,
           PixelFormat::RGB,
@@ -33,16 +33,17 @@ MkvRecorderElement::MkvRecorderElement(std::string location)
         seg.input_caps = ctx.upstream_caps;
         seg.output_caps = ctx.upstream_caps;
 
-        // H264(_NVMM) arrives already encoded — just parse it for the muxer.
-        // Anything else is raw video; matroskamux accepts it directly once
-        // it's in system memory, hence the plain videoconvert.
-        std::string prefix = (input == PixelFormat::H264 || input == PixelFormat::H264_NVMM)
-            ? "h264parse ! "
-            : "videoconvert ! ";
+        std::string prefix;
+        if (input == PixelFormat::H264 || input == PixelFormat::H264_NVMM)
+            prefix = "h264parse ! ";
+        else if (input == PixelFormat::NV12_NVMM || ctx.upstream_caps.is_nvmm) {
+            if (!ctx.hw.has_nvvidconv) throw std::runtime_error("MKV recording of raw NVMM requires nvvidconv");
+            prefix = ctx.hw.nvvidconv_name + " ! video/x-raw,format=I420 ! ";
+        } else if (input != PixelFormat::MJPEG)
+            prefix = "videoconvert ! video/x-raw,format=(string){I420,BGR,RGB,YUY2,GRAY8} ! ";
 
-        seg.gst_string = fmt::format(
-            "{}matroskamux name={}_mux ! filesink name={}_sink location={}",
-            prefix, self->name_, self->name_, self->location_);
+        seg.gst_string = fmt::format("{}matroskamux name={}_mux ! filesink name={}_sink",
+                                     prefix, self->name_, self->name_);
         return seg;
     };
     *static_cast<UnresolvedSegment*>(this) = UnresolvedSegment(name_, std::move(resolver), preferredInputFormats());
@@ -53,33 +54,57 @@ void MkvRecorderElement::setup(Pipeline* parent) {
     if (!el) throw std::runtime_error("MkvRecorderElement: matroskamux '" + name_ + "_mux' not found");
     mux_ = el;
 
-    // Explicit setMetadata()/metadata_file/calibration_file (this element's
-    // own config) wins; otherwise fall back to whatever the pipeline-level
-    // scratchpad has (see YAMLPipeline::fromFile / Scratchpad::kCameraMetadataKey).
-    if (pending_metadata_) {
-        applyMetadata(*pending_metadata_);
-    } else if (auto yaml = parent->scratchpad()->get(Scratchpad::kCameraMetadataKey)) {
-        applyMetadata(CameraMetadata::fromYaml(*yaml));
-    }
+    auto* file = parent->getGstElement(name_ + "_sink");
+    if (!file) throw std::runtime_error("MKV recorder has no file sink");
+    g_object_set(file, "location", location_.c_str(), nullptr);
+    gst_object_unref(file);
+    scratchpad_ = parent->scratchpad();
+    video_pad_ = gst_element_get_static_pad(mux_, "video_0");
+    if (!video_pad_) throw std::runtime_error("MKV recorder has no video input pad");
+    probe_id_ = gst_pad_add_probe(video_pad_, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+        [](GstPad*, GstPadProbeInfo* info, gpointer data) {
+            if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_EOS) {
+                auto* recorder = static_cast<MkvRecorderElement*>(data);
+                try {
+                    recorder->writeMetadata();
+                } catch (const std::exception& e) {
+                    GST_ELEMENT_ERROR(recorder->mux_, STREAM, MUX, ("Could not save recording metadata: %s", e.what()), (nullptr));
+                }
+            }
+            return GST_PAD_PROBE_OK;
+        }, this, nullptr);
+    parent->requireRecordingFinalization();
 
     LockFreeLogger::getInstance().info("mkv_recorder",
         fmt::format("{} recording to {}", name_, location_));
 }
 
 void MkvRecorderElement::bringdown(Pipeline* /*parent*/) {
+    if (video_pad_) {
+        gst_pad_remove_probe(video_pad_, probe_id_);
+        gst_object_unref(video_pad_);
+        video_pad_ = nullptr;
+    }
     if (mux_) { gst_object_unref(mux_); mux_ = nullptr; }
 }
 
 void MkvRecorderElement::setMetadata(const CameraMetadata& metadata) {
-    pending_metadata_ = metadata;
-    if (mux_) applyMetadata(metadata);
+    setMetadataYaml(metadata.toYaml());
 }
 
-void MkvRecorderElement::applyMetadata(const CameraMetadata& metadata) {
-    // GST_TAG_COMMENT, not GST_TAG_EXTENDED_COMMENT: matroskamux silently
-    // drops the latter (verified empirically) but writes/round-trips the
-    // former as the file's global COMMENT tag.
-    std::string tag_value = "camera-metadata=" + metadata.toYaml();
+void MkvRecorderElement::setMetadataYaml(std::string yaml) {
+    std::lock_guard lock(metadata_mutex_);
+    camera_override_ = std::move(yaml);
+}
+
+void MkvRecorderElement::writeMetadata() {
+    auto entries = scratchpad_->snapshot();
+    {
+        std::lock_guard lock(metadata_mutex_);
+        if (camera_override_) entries[Scratchpad::kCameraMetadataKey] = *camera_override_;
+    }
+    if (entries.empty()) return;
+    const auto tag_value = metadata_io::recordingComment(entries);
     GstTagList* tags = gst_tag_list_new(GST_TAG_COMMENT, tag_value.c_str(), nullptr);
     gst_tag_setter_merge_tags(GST_TAG_SETTER(mux_), tags, GST_TAG_MERGE_REPLACE);
     gst_tag_list_unref(tags);
@@ -91,19 +116,10 @@ REGISTER_PIPELINE_ELEMENT(MkvRecorderElement, [](const YAML::Node& cfg) {
     auto element = std::make_shared<camera_driver::MkvRecorderElement>(
         cfg["location"].as<std::string>());
 
-    camera_driver::CameraMetadata metadata;
-    bool have_metadata = false;
     if (cfg["metadata_file"]) {
-        std::ifstream in(cfg["metadata_file"].as<std::string>());
-        std::stringstream ss;
-        ss << in.rdbuf();
-        metadata = camera_driver::CameraMetadata::fromYaml(ss.str());
-        have_metadata = true;
+        element->setMetadataYaml(camera_driver::metadata_io::readMetadataYaml(cfg["metadata_file"].as<std::string>()));
     } else if (cfg["calibration_file"]) {
-        metadata.calibration = camera_driver::CameraMetadata::calibrationFromYamlFile(
-            cfg["calibration_file"].as<std::string>());
-        have_metadata = true;
+        element->setMetadataYaml(camera_driver::metadata_io::readCalibrationYaml(cfg["calibration_file"].as<std::string>()));
     }
-    if (have_metadata) element->setMetadata(metadata);
     return element;
 });

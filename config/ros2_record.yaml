@@ -1,0 +1,4 @@
+elements:
+  - {type: ROS2Source, topic: /camera/image_raw}
+  - {type: OVideoResizeConvert, outputs: [H264]}
+  - {type: MkvRecorderElement, location: "front camera.mkv"}

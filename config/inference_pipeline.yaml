@@ -1,0 +1,21 @@
+# ── Inference sub-pipeline ───────────────────────────────────────────────────
+# Reads the raw GPU frame handed off above, fans out to 3 Triton inferserver
+# instances (each config's own network-input dims handle any resize).
+pipeline:
+  type: Pipeline
+
+elements:
+  - type: NvUnixFdSrcElement
+    socket: /tmp/camera_nv.sock
+    format: nv12_nvmm
+    width: 1280
+    height: 720
+
+  - type: MuxElement
+    branches:
+      - - type: InferServerElement
+          config_file: configs/inferserver_1.txt
+      - - type: InferServerElement
+          config_file: configs/inferserver_2.txt
+      - - type: InferServerElement
+          config_file: configs/inferserver_3.txt

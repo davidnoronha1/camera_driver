@@ -1,0 +1,10 @@
+plugins:
+  - ../build/plugins/libgstFlipHorizontal.so
+
+elements:
+  - type: videotestsrc
+    properties: {pattern: smpte, num-buffers: 1}
+  - type: FlipHorizontal
+  - type: jpegenc
+  - type: filesink
+    properties: {location: flipped.jpg}

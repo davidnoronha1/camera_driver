@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../pipeline/pipeline.hpp"
+#include "../element_registry.hpp"
 #include <string>
 #include <yaml-cpp/yaml.h>
 
@@ -13,11 +14,8 @@ class YAMLPipeline {
 public:
     // Parses the config file and returns a ready-to-build Pipeline (or subclass).
     // Throws std::runtime_error on parse errors or unknown element types.
-    static std::unique_ptr<Pipeline> fromFile(const std::string& path);
-
-private:
-    static std::shared_ptr<PipelineElement> buildElement(const YAML::Node& node);
-    static std::vector<std::shared_ptr<PipelineElement>> buildElementList(const YAML::Node& list);
+    static std::unique_ptr<Pipeline> fromFile(const std::string& path,
+        const ElementRegistry& registry = ElementRegistry::instance());
 };
 
 } // namespace camera_driver

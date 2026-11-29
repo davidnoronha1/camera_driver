@@ -13,6 +13,8 @@
 
 namespace camera_driver {
 
+struct FrameContext;
+
 class Pipeline {
 public:
     Pipeline();
@@ -48,6 +50,9 @@ public:
 
     // Signal the pipeline to stop (thread-safe, can be called from any thread).
     void stop();
+    // Recorders need EOS to commit Matroska tags and the seek index on stop.
+    void requireRecordingFinalization() { has_recording_ = true; }
+    bool failed() const { return failed_; }
 
     // Returns the fully assembled GST pipeline string (available after build()).
     const std::string& gstString() const { return gst_string_; }
@@ -59,6 +64,8 @@ public:
     // camera_driver::GstElement (elements/gst_element.hpp) declared first,
     // silently resolving to the wrong type depending on #include order.
     ::GstElement* getGstElement(const std::string& name) const;
+
+    guint addFrameContext(std::shared_ptr<FrameContext> context);
 
     const hw::HWCaps& hwCaps() const { return hw_; }
 
@@ -75,6 +82,8 @@ public:
     void startScratchpadServer(const std::string& socket_path);
 
 protected:
+    std::vector<std::shared_ptr<FrameContext>> frame_contexts_;
+    static void bindFrameContexts(::GstElement* root, const std::vector<std::shared_ptr<FrameContext>>& contexts);
     std::vector<std::shared_ptr<PipelineElement>> elements_;
     std::string  gst_string_;
     hw::HWCaps   hw_;
@@ -91,7 +100,12 @@ protected:
     GMainContext* glib_context_ = nullptr;
 
     std::atomic<bool> running_{false};
+    bool failed_ = false;
     bool torn_down_ = false;
+    bool has_recording_ = false;
+    bool playing_ = false;
+    bool received_eos_ = false;
+    size_t setup_count_ = 0;
 
     // Resolution internals
     std::vector<ResolvedSegment> resolved_linear_; // resolved segments for the main chain

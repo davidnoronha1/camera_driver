@@ -20,7 +20,7 @@ struct PipelineContext {
     std::vector<PixelFormat> downstream_prefs;
 
     // Available V4L2 formats from the upstream V4L2SrcElement (if applicable).
-    // Populated by V4L2SrcElement so OptimizedConverter can check native formats.
+    // Populated by V4L2SrcElement so OVideoResizeConvert can check native formats.
     std::vector<v4l2probe::FormatInfo> v4l2_formats;
 
     // Reference to the owning pipeline (for advanced resolvers).

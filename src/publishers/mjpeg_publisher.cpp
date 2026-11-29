@@ -3,6 +3,9 @@
 #include "camera_driver/lflogger.hpp"
 #include "camera_driver/pipeline/pipeline.hpp"
 #include <atomic>
+#include <future>
+#include <map>
+#include <poll.h>
 #include <arpa/inet.h>
 #include <fmt/format.h>
 #include <gst/app/gstappsink.h>
@@ -22,15 +25,12 @@ MJPEGPublisher::MJPEGPublisher(int port, int jpeg_quality)
 {
     name_       = "mjpeg_pub_" + std::to_string(g_mjpeg_id++);
     gst_string_ = fmt::format(
-        "appsink name={} max-buffers=2 drop=true sync=false emit-signals=false",
+        "appsink name={} caps=image/jpeg max-buffers=2 drop=true sync=false emit-signals=false",
         name_);
 }
 
 MJPEGPublisher::~MJPEGPublisher() {
-    running_ = false;
-    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
-    if (listen_thread_.joinable()) listen_thread_.join();
-    if (appsink_) { gst_object_unref(appsink_); appsink_ = nullptr; }
+    bringdown(nullptr);
 }
 
 std::vector<PixelFormat> MJPEGPublisher::preferredInputFormats() const {
@@ -76,8 +76,9 @@ void MJPEGPublisher::setup(Pipeline* parent) {
 void MJPEGPublisher::bringdown(Pipeline* /*parent*/) {
     running_ = false;
     frame_cv_.notify_all();
-    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+    if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
     if (listen_thread_.joinable()) listen_thread_.join();
+    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
     if (appsink_) { gst_object_unref(appsink_); appsink_ = nullptr; }
 }
 
@@ -122,17 +123,34 @@ GstFlowReturn MJPEGPublisher::onNewSample(GstAppSink* sink, gpointer data) {
 }
 
 void MJPEGPublisher::listenLoop() {
+    std::map<int, std::future<void>> clients;
+    pollfd listener{listen_fd_, POLLIN, 0};
     while (running_) {
-        fd_set fds; FD_ZERO(&fds); FD_SET(listen_fd_, &fds);
-        timeval tv{1, 0};
-        if (select(listen_fd_ + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
+        std::erase_if(clients, [](auto& client) {
+            if (client.second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return false;
+            ::close(client.first);
+            return true;
+        });
+        if (poll(&listener, 1, 1000) <= 0 || !running_) continue;
 
-        sockaddr_in client_addr{};
-        socklen_t len = sizeof(client_addr);
-        int client_fd = accept(listen_fd_, reinterpret_cast<sockaddr*>(&client_addr), &len);
-        if (client_fd < 0) continue;
-
-        std::thread([this, client_fd]() { serveClient(client_fd); }).detach();
+        int fd = accept(listen_fd_, nullptr, nullptr);
+        if (fd < 0) continue;
+        try {
+            clients.emplace(fd, std::async(std::launch::async, [this, fd] {
+                serveClient(fd);
+                ::shutdown(fd, SHUT_RDWR);
+            }));
+        } catch (const std::system_error& e) {
+            ::close(fd);
+            LockFreeLogger::getInstance().warn("mjpeg_pub", e.what());
+        }
+    }
+    // Wake clients blocked in recv/send before joining their workers.
+    for (auto& client : clients) ::shutdown(client.first, SHUT_RDWR);
+    for (auto& [fd, worker] : clients) {
+        worker.wait();
+        ::close(fd);
     }
 }
 
@@ -152,7 +170,6 @@ void MJPEGPublisher::serveClient(int fd) {
             "Connection: close\r\n\r\n{}",
             body.empty() ? "404 Not Found" : "200 OK", body.size(), body);
         send(fd, resp.c_str(), resp.size(), MSG_NOSIGNAL);
-        ::close(fd);
         return;
     }
 
@@ -186,7 +203,6 @@ void MJPEGPublisher::serveClient(int fd) {
         if (send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) < 0) break;
         if (send(fd, "\r\n", 2, MSG_NOSIGNAL) < 0) break;
     }
-    ::close(fd);
 }
 
 } // namespace camera_driver

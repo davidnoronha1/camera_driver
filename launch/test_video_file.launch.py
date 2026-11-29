@@ -6,22 +6,12 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     pkg_share = get_package_share_directory('camera_driver')
-    video_path = os.path.join(pkg_share, 'resource', 'dock_vid.mkv')
-
     return LaunchDescription([
         Node(
             package='camera_driver',
-            executable='camera_driver_exe',
-            name='camera_driver',
-            parameters=[{
-                'image_source': 'file://' + video_path,
-                'ros_topic': 'camera',
-                'camera_frame_id': 'camera',
-                'framerate': 30,
-                'bitrate': 2000,
-                'crop': '0,0,0.5,1',
-                'port': 8554,
-            }],
+            executable='camera_driver_ros2_node',
+            cwd=pkg_share,
+            arguments=[os.path.join(pkg_share, 'config', 'ros2_playback.yaml')],
             output='screen',
         ),
     ])

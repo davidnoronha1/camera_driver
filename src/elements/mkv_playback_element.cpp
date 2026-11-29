@@ -7,6 +7,8 @@
 #include <atomic>
 #include <fmt/format.h>
 #include <stdexcept>
+#include <iomanip>
+#include <sstream>
 
 namespace camera_driver {
 
@@ -22,26 +24,10 @@ MkvPlaybackElement::MkvPlaybackElement(std::string location)
     auto resolver = [self](const PipelineContext& ctx) -> ResolvedSegment {
         auto& log = LockFreeLogger::getInstance();
 
-        // Read and publish calibration/pose to the scratchpad here (not in
-        // setup()) so it's available before any later element's resolver
-        // runs — see the header comment for why.
+        auto info = metadata_io::readRecordingInfo(self->location_);
         if (ctx.pipeline) {
-            try {
-                auto metadata = metadata_io::readMetadataFromFile(self->location_);
-                if (metadata) {
-                    ctx.pipeline->scratchpad()->set(Scratchpad::kCameraMetadataKey, metadata->toYaml());
-                    log.info("mkv_playback", fmt::format(
-                        "{} published camera-metadata to scratchpad (calibration={}, pose={})",
-                        self->name_, metadata->calibration.has_value(), metadata->pose.has_value()));
-                } else {
-                    log.warn("mkv_playback", fmt::format(
-                        "{} no camera-metadata found in {}", self->name_, self->location_));
-                }
-            } catch (const std::exception& e) {
-                log.warn("mkv_playback", fmt::format(
-                    "{} failed to read metadata from {}: {} — continuing without it",
-                    self->name_, self->location_, e.what()));
-            }
+            for (auto& [key, value] : info.metadata)
+                ctx.pipeline->scratchpad()->set(key, std::move(value));
         }
 
         // nvv4l2decoder is DeepStream's cross-platform (Jetson + dGPU)
@@ -53,7 +39,10 @@ MkvPlaybackElement::MkvPlaybackElement(std::string location)
         seg.name = self->name_;
         seg.input_caps.is_any = true;
 
-        if (ctx.hw.has_nvv4l2h264dec) {
+        if (info.media_type != "video/x-h264") {
+            decoder = "decodebin";
+            seg.output_caps.is_any = true;
+        } else if (ctx.hw.has_nvv4l2h264dec) {
             decoder = "nvv4l2decoder";
             seg.output_caps.format = PixelFormat::NV12_NVMM;
             seg.output_caps.is_nvmm = true;
@@ -69,9 +58,10 @@ MkvPlaybackElement::MkvPlaybackElement(std::string location)
                 "DeepStream decode plugins, or gstreamer1.0-libav for avdec_h264)");
         }
 
-        seg.gst_string = fmt::format(
-            "filesrc location={} ! matroskademux name={}_demux ! h264parse ! {}",
-            self->location_, self->name_, decoder);
+        std::ostringstream location;
+        location << std::quoted(self->location_);
+        seg.gst_string = fmt::format("filesrc location={} ! matroskademux name={}_demux {}_demux.video_0 ! {}{}",
+            location.str(), self->name_, self->name_, info.media_type == "video/x-h264" ? "h264parse ! " : "", decoder);
 
         log.info("mkv_playback", fmt::format("{} playing back {} via {}",
             self->name_, self->location_, decoder));

@@ -4,13 +4,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    add_compile_options(-Wall -Wextra -Wpedantic)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
 endif()
 
 # ── Options ──────────────────────────────────────────────────────────────────
 option(CAMERA_DRIVER_WITH_ROS2    "Enable ROS2 publisher and node"  OFF)
 option(CAMERA_DRIVER_WITH_RTSP    "Enable RTSP pipeline support"    ON)
-option(CAMERA_DRIVER_WITH_CUDA    "Enable NvCUDAPublisher (NvBufSurface + GstCudaMemory)" OFF)
+option(CAMERA_DRIVER_WITH_CUDA    "Enable NvCUDACallback (NvBufSurface + GstCudaMemory)" OFF)
 option(CAMERA_DRIVER_WITH_ICEORYX "Enable IceOryxPublisher (requires system-installed iceoryx_posh)" OFF)
 
 # Root of the DeepStream SDK install, used to locate nvbufsurface headers/libs
@@ -18,7 +18,7 @@ option(CAMERA_DRIVER_WITH_ICEORYX "Enable IceOryxPublisher (requires system-inst
 set(CAMERA_DRIVER_DEEPSTREAM_DIR "/opt/nvidia/deepstream/deepstream" CACHE PATH
     "DeepStream SDK root (expects sources/includes/ and lib/ beneath it)")
 
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake)
+set(CAMERA_DRIVER_ELEMENT_SOURCES "" CACHE STRING "Additional registered pipeline element .cpp files")
 
 # ── Core dependencies ────────────────────────────────────────────────────────
 find_package(PkgConfig REQUIRED)
@@ -30,26 +30,23 @@ pkg_check_modules(GST REQUIRED
 
 find_package(fmt REQUIRED)
 find_package(yaml-cpp REQUIRED)
-# No OpenCV here, deliberately: this binary can run nvjpegenc (DeepStream),
-# and OpenCV's libjpeg link collides with libnvds_lljpeg.so's private jpeg
-# symbols at the process's global symbol table, aborting the process. Any
-# OpenCV-based frame handling must live in a separate process.
+# Keep OpenCV image codecs out of the driver: their libjpeg can conflict with
+# DeepStream's nvjpegenc. The optional flip example uses only opencv_core.
 
 # ── Core library (no ROS2 dependency) ────────────────────────────────────────
 set(CORE_SOURCES
+    src/element_registry.cpp
     src/pipeline/pipeline.cpp
     src/elements/gst_element.cpp
     src/elements/v4l2_src_element.cpp
     src/elements/rtsp_src_element.cpp
     src/elements/nv_unixfd_src_element.cpp
-    src/elements/custom_src_element.cpp
-    src/elements/optimized_converter.cpp
+    src/elements/o_video_resize_convert.cpp
     src/elements/mux_element.cpp
     src/elements/auto_video_converter.cpp
     src/elements/mkv_recorder_element.cpp
     src/elements/mkv_playback_element.cpp
-    src/elements/mcap_sink_element.cpp
-    src/elements/mcap_source_element.cpp
+    ${CAMERA_DRIVER_ELEMENT_SOURCES}
     src/elements/undistort_element.cpp
     src/elements/infer_server_element.cpp
     src/gst/undistort_filter.cpp
@@ -60,9 +57,10 @@ set(CORE_SOURCES
     src/pipelines/yaml_pipeline.cpp
     src/metadata/camera_metadata.cpp
     src/metadata/metadata_io.cpp
-    src/scratchpad.cpp
     src/scratchpad_server.cpp
 )
+
+set_source_files_properties(src/gst/undistort_filter.cpp PROPERTIES COMPILE_DEFINITIONS CAMERA_DRIVER_EMBED_FRAME_PLUGIN)
 
 add_library(camera_driver_core STATIC ${CORE_SOURCES})
 
@@ -78,9 +76,16 @@ target_link_libraries(camera_driver_core
         yaml-cpp
     PRIVATE
         ${GST_LIBRARIES}
-        mcap
-        lz4
-        zstd)
+        ${CMAKE_DL_LIBS})
+
+foreach(element_source IN LISTS CAMERA_DRIVER_ELEMENT_SOURCES)
+    get_filename_component(element_path "${element_source}" REALPATH BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_source_files_properties("${element_path}" PROPERTIES COMPILE_DEFINITIONS CAMERA_DRIVER_EMBED_FRAME_PLUGIN)
+    if(element_path STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/examples/flip_horizontal.cpp")
+        find_package(OpenCV REQUIRED COMPONENTS core)
+        target_link_libraries(camera_driver_core PRIVATE opencv_core)
+    endif()
+endforeach()
 
 target_compile_options(camera_driver_core PRIVATE ${GST_CFLAGS_OTHER})
 
@@ -101,7 +106,7 @@ elseif(CAMERA_DRIVER_WITH_RTSP AND NOT GST_RTSP_FOUND)
         "Install libgstrtspserver-1.0-dev to enable it.")
 endif()
 
-# ── Optional: NvCUDAPublisher (NvBufSurface + GstCudaMemory) ─────────────────
+# ── Optional: NvCUDACallback (NvBufSurface + GstCudaMemory) ─────────────────
 if(CAMERA_DRIVER_WITH_CUDA)
     find_package(CUDAToolkit)
     pkg_check_modules(GST_CUDA gstreamer-cuda-1.0>=1.20)
@@ -121,7 +126,7 @@ if(CAMERA_DRIVER_WITH_CUDA)
 endif()
 
 if(CAMERA_DRIVER_WITH_CUDA AND CAMERA_DRIVER_CUDA_DEPS_FOUND)
-    target_sources(camera_driver_core PRIVATE src/publishers/nv_cuda_publisher.cpp)
+    target_sources(camera_driver_core PRIVATE src/elements/nv_cuda_callback.cpp)
     target_compile_definitions(camera_driver_core PUBLIC CAMERA_DRIVER_WITH_CUDA)
     target_include_directories(camera_driver_core PRIVATE
         ${GST_CUDA_INCLUDE_DIRS}
@@ -134,27 +139,26 @@ if(CAMERA_DRIVER_WITH_CUDA AND CAMERA_DRIVER_CUDA_DEPS_FOUND)
         ${CAMERA_DRIVER_NVBUFSURFTRANSFORM_LIB})
 elseif(CAMERA_DRIVER_WITH_CUDA AND NOT CAMERA_DRIVER_CUDA_DEPS_FOUND)
     message(WARNING "CUDA/gstreamer-cuda-1.0/DeepStream nvbufsurface deps not found — "
-        "NvCUDAPublisher disabled. Install the CUDA toolkit, "
+        "NvCUDACallback disabled. Install the CUDA toolkit, "
         "libgstreamer-plugins-bad1.0-dev, and set CAMERA_DRIVER_DEEPSTREAM_DIR "
         "to your DeepStream SDK root to enable it.")
 endif()
 
-# ── Optional: CUDA display demo (separate process, links OpenCV) ────────────
-# Deliberately its own executable, not part of camera_driver_exe: OpenCV (and
-# its libjpeg) must not share a process with nvjpegenc — see the comment atop
-# CustomPublisher. This binary only touches NvCUDAPublisher, never nvjpegenc,
-# so linking OpenCV here is safe.
-option(CAMERA_DRIVER_BUILD_CUDA_DEMO "Build examples/cuda_display_demo (requires CAMERA_DRIVER_WITH_CUDA + OpenCV)" OFF)
+if(NOT (CAMERA_DRIVER_WITH_CUDA AND CAMERA_DRIVER_CUDA_DEPS_FOUND))
+    target_sources(camera_driver_core PRIVATE src/elements/nv_cuda_callback_unavailable.cpp)
+endif()
+
+# ── Optional: CUDA display demo ──────────────────────────────────────────────
+option(CAMERA_DRIVER_BUILD_CUDA_DEMO "Build the CUDA red-tint callback demo" OFF)
 if(CAMERA_DRIVER_BUILD_CUDA_DEMO)
     if(NOT (CAMERA_DRIVER_WITH_CUDA AND CAMERA_DRIVER_CUDA_DEPS_FOUND))
         message(WARNING "CAMERA_DRIVER_BUILD_CUDA_DEMO requires CAMERA_DRIVER_WITH_CUDA "
             "with all its deps found — cuda_display_demo disabled.")
     else()
-        find_package(OpenCV QUIET COMPONENTS core imgproc highgui)
         # red_tint.cu (the demo's red-tint kernel) needs an actual CUDA
         # compiler, which find_package(CUDAToolkit) above does not require.
         find_program(CAMERA_DRIVER_NVCC nvcc HINTS "${CUDAToolkit_BIN_DIR}")
-        if(OpenCV_FOUND AND CAMERA_DRIVER_NVCC)
+        if(CAMERA_DRIVER_NVCC)
             enable_language(CUDA)
             set(CMAKE_CUDA_STANDARD 17)
             # Covers Turing through Ada (desktop dGPUs); override with
@@ -164,15 +168,14 @@ if(CAMERA_DRIVER_BUILD_CUDA_DEMO)
             endif()
 
             add_executable(cuda_display_demo
-                examples/cuda_display_demo.cpp
-                examples/red_tint.cu)
-            target_include_directories(cuda_display_demo PRIVATE ${OpenCV_INCLUDE_DIRS})
+                src/main_standalone.cpp
+                examples/cuda_display/demo.cpp
+                examples/cuda_display/red_tint.cu)
+            target_compile_definitions(cuda_display_demo PRIVATE
+                CAMERA_DRIVER_DEFAULT_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/examples/cuda_display/pipeline.yaml")
             target_link_libraries(cuda_display_demo PRIVATE
                 -Wl,--whole-archive camera_driver_core -Wl,--no-whole-archive
-                ${OpenCV_LIBS}
                 CUDA::cudart)
-        elseif(NOT OpenCV_FOUND)
-            message(WARNING "OpenCV not found — cuda_display_demo disabled.")
         else()
             message(WARNING "nvcc not found — cuda_display_demo disabled (its "
                 "red-tint kernel needs a CUDA compiler, not just the runtime).")
@@ -210,26 +213,64 @@ target_link_libraries(camera_driver_exe PRIVATE
 # file" even though it linked fine.
 set_target_properties(camera_driver_exe PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
 
+if(BUILD_TESTING)
+    enable_testing()
+    enable_language(C)
+    include(cmake/CameraDriverFramePlugin.cmake)
+    camera_driver_add_frame_plugin(CFrameCheck test/frame_plugin_c.c)
+    camera_driver_add_frame_plugin(FramePluginCheck test/frame_plugin.cpp)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/frame_plugin_$<CONFIG>.yaml"
+        INPUT "${CMAKE_CURRENT_SOURCE_DIR}/test/frame_plugin.yaml.in")
+    add_executable(undistort_test test/undistort.cpp)
+    target_link_libraries(undistort_test PRIVATE -Wl,--whole-archive camera_driver_core -Wl,--no-whole-archive)
+    add_executable(mkv_recording_test test/mkv_recording.cpp)
+    target_link_libraries(mkv_recording_test PRIVATE -Wl,--whole-archive camera_driver_core -Wl,--no-whole-archive)
+    add_test(NAME mkv_recording_metadata COMMAND mkv_recording_test)
+    set_tests_properties(mkv_recording_metadata PROPERTIES TIMEOUT 20)
+    add_test(NAME undistort_preparation COMMAND undistort_test)
+    add_test(NAME frame_plugin_context
+        COMMAND camera_driver_exe "${CMAKE_CURRENT_BINARY_DIR}/frame_plugin_$<CONFIG>.yaml")
+endif()
+
+install(DIRECTORY include/ DESTINATION include)
+install(FILES cmake/CameraDriverFramePlugin.cmake cmake/frame_plugin_c.cpp DESTINATION share/camera_driver/cmake)
+
 # ── Optional: ROS2 publisher + ROS2 node ─────────────────────────────────────
 if(CAMERA_DRIVER_WITH_ROS2)
     find_package(ament_cmake REQUIRED)
     find_package(rclcpp REQUIRED)
+    find_package(rclcpp_components REQUIRED)
     find_package(sensor_msgs REQUIRED)
     find_package(std_msgs REQUIRED)
-    find_package(image_transport REQUIRED)
+    find_package(image_transport QUIET)
     find_package(camera_info_manager REQUIRED)
 
-    add_library(camera_driver_ros2 STATIC src/publishers/ros2_publisher.cpp)
+    add_library(camera_driver_ros2 STATIC src/publishers/ros2_publisher.cpp src/elements/ros2_source.cpp src/ros2_pipeline.cpp)
+    set_target_properties(camera_driver_core camera_driver_ros2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(camera_driver_ros2 PUBLIC CAMERA_DRIVER_WITH_ROS2)
     target_link_libraries(camera_driver_ros2 PUBLIC camera_driver_core)
     ament_target_dependencies(camera_driver_ros2
-        rclcpp sensor_msgs image_transport camera_info_manager)
+        PUBLIC rclcpp sensor_msgs camera_info_manager)
+
+    if(image_transport_FOUND)
+        target_compile_definitions(camera_driver_ros2 PUBLIC CAMERA_DRIVER_WITH_IMAGE_TRANSPORT)
+        ament_target_dependencies(camera_driver_ros2 PUBLIC image_transport)
+    else()
+        message(WARNING "image_transport unavailable. ROS2Source and ROS2Publisher support raw sensor_msgs/Image only.")
+    endif()
+
+    add_library(camera_driver_component SHARED src/ros2_component.cpp)
+    target_link_libraries(camera_driver_component PRIVATE camera_driver_ros2
+        -Wl,--whole-archive camera_driver_core -Wl,--no-whole-archive)
+    ament_target_dependencies(camera_driver_component PUBLIC rclcpp_components)
+    rclcpp_components_register_nodes(camera_driver_component "camera_driver::PipelineComponent")
+    set_target_properties(camera_driver_component PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+    install(TARGETS camera_driver_component LIBRARY DESTINATION lib)
 
     add_executable(camera_driver_ros2_node src/ros2_node.cpp)
     target_compile_definitions(camera_driver_ros2_node PRIVATE CAMERA_DRIVER_WITH_ROS2)
-    target_link_libraries(camera_driver_ros2_node PRIVATE camera_driver_ros2)
-    ament_target_dependencies(camera_driver_ros2_node
-        rclcpp sensor_msgs image_transport camera_info_manager)
+    target_link_libraries(camera_driver_ros2_node PRIVATE camera_driver_ros2
+        -Wl,--whole-archive camera_driver_core -Wl,--no-whole-archive)
 
     install(TARGETS camera_driver_ros2_node camera_driver_exe
         DESTINATION lib/${PROJECT_NAME})
@@ -239,6 +280,12 @@ if(CAMERA_DRIVER_WITH_ROS2)
         DESTINATION share/${PROJECT_NAME})
 
     if(BUILD_TESTING)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_executable(ros2_frame_ownership_test test/ros2_frame_ownership.cpp)
+        target_link_libraries(ros2_frame_ownership_test PRIVATE camera_driver_ros2)
+        add_test(NAME ros2_frame_ownership COMMAND ros2_frame_ownership_test)
+        add_test(NAME ros2_component_frames COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/ros2_component.py")
         find_package(ament_lint_auto REQUIRED)
         ament_lint_auto_find_test_dependencies()
     endif()
@@ -246,6 +293,5 @@ if(CAMERA_DRIVER_WITH_ROS2)
     ament_package()
 else()
     install(TARGETS camera_driver_exe DESTINATION bin)
-    install(DIRECTORY include/ DESTINATION include)
     install(DIRECTORY config/ DESTINATION share/camera_driver/config)
 endif()

@@ -35,7 +35,7 @@ std::string RTSPPipeline::assemblePipeline() {
         {
             throw std::runtime_error(fmt::format(
                 "RTSPPipeline: last element '{}' outputs {} but H264 is required. "
-                "Add OptimizedConverter({{PixelFormat::H264}}) before RTSPPipeline.",
+                "Add OVideoResizeConvert({{PixelFormat::H264}}) before RTSPPipeline.",
                 last.name, pixelFormatName(last.output_caps.format)));
         }
     }
@@ -70,6 +70,17 @@ void RTSPPipeline::run() {
     GstRTSPMediaFactory* factory = gst_rtsp_media_factory_new();
     gst_rtsp_media_factory_set_launch(factory, fmt::format("( {} )", gst_string_).c_str());
     gst_rtsp_media_factory_set_shared(factory, TRUE);
+
+    if (!frame_contexts_.empty()) {
+        using Contexts = decltype(frame_contexts_);
+        auto configure = +[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
+            auto* bin = gst_rtsp_media_get_element(media);
+            bindFrameContexts(bin, *static_cast<Contexts*>(data));
+            gst_object_unref(bin);
+        };
+        g_signal_connect_data(factory, "media-configure", G_CALLBACK(configure), new Contexts(frame_contexts_),
+            [](gpointer p, GClosure*) { delete static_cast<Contexts*>(p); }, GConnectFlags(0));
+    }
 
     gst_rtsp_mount_points_add_factory(mount_points_, mount_point_.c_str(), factory);
     gst_object_unref(mount_points_); mount_points_ = nullptr;

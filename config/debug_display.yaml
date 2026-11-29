@@ -9,7 +9,7 @@ elements:
     height: 720
     fps: 30
 
-  - type: OptimizedConverter
+  - type: OVideoResizeConvert
     outputs: [MJPEG]
     quality: 85
 

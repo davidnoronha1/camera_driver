@@ -1,0 +1,8 @@
+# Run from the installed package share directory (test_video_file.launch.py sets it).
+elements:
+  - type: MkvPlaybackElement
+    location: resource/dock_vid.mkv
+  - type: OVideoResizeConvert
+    outputs: [RGB]
+  - type: ROS2Publisher
+    topic: camera

@@ -1,0 +1,11 @@
+elements:
+  - type: videotestsrc
+    properties: {is-live: true, pattern: ball}
+  - type: cudaupload
+  - type: capsfilter
+    properties: {caps: "video/x-raw(memory:CUDAMemory),format=NV12"}
+  - type: RedTint
+  - type: cudadownload
+  - type: AutoVideoConverterElement
+    target: BGR
+  - type: autovideosink

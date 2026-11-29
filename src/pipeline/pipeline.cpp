@@ -1,15 +1,93 @@
 #include "camera_driver/pipeline/pipeline.hpp"
+#include "camera_driver/frame_plugin_options.hpp"
 #include "camera_driver/pipeline/pipeline_context.hpp"
 #include "camera_driver/elements/mux_element.hpp"
 #include "camera_driver/lflogger.hpp"
 #include <fmt/format.h>
 #include <stdexcept>
+#include <regex>
 
 namespace camera_driver {
+
+namespace {
+
+void reportCaps(::GstPad* output, ::GstPad* input, bool failed_link) {
+    GstCaps* offered = gst_pad_get_current_caps(output);
+    if (!offered) offered = gst_pad_query_caps(output, nullptr);
+    GstCaps* required = gst_pad_query_caps(input, nullptr);
+    // An empty query can be propagated from another link, e.g. EMPTY -> ANY
+    // at a fakesink. Report the pads that actually impose conflicting caps.
+    bool conflict = !gst_caps_is_empty(offered) && !gst_caps_is_empty(required) &&
+                    !gst_caps_can_intersect(offered, required);
+    if (failed_link || conflict) {
+        gchar* from = gst_caps_to_string(offered);
+        gchar* to = gst_caps_to_string(required);
+        const bool gpu = g_strrstr(to, "memory:NVMM") || g_strrstr(to, "memory:CUDAMemory");
+        const bool encoded = g_str_has_prefix(to, "image/jpeg") || g_str_has_prefix(to, "video/x-h264");
+        const char* hint = "For a raw pixel-format mismatch, insert AutoVideoConverterElement here. "
+                           "Use OVideoResizeConvert for a size mismatch.";
+        if (gpu) hint = "Use an NVIDIA converter or upload element for the required GPU memory.";
+        else if (encoded) hint = "Use OVideoResizeConvert to encode the required format upstream.";
+        else if (g_str_has_prefix(from, "image/jpeg") || g_str_has_prefix(from, "video/x-h264"))
+            hint = "Decode the upstream stream before converting its raw pixel format.";
+        LockFreeLogger::getInstance().warn("pipeline", fmt::format(
+            "Caps mismatch: {}:{} offers [{}], {}:{} accepts [{}]. {}",
+            GST_DEBUG_PAD_NAME(output), from, GST_DEBUG_PAD_NAME(input), to, hint));
+        g_free(from);
+        g_free(to);
+    }
+    gst_caps_unref(offered);
+    gst_caps_unref(required);
+}
+
+// gst_parse_launch returns the partial bin and identifies the two elements it could not link.
+void reportLinkFailure(::GstElement* bin, const std::string& message) {
+    std::smatch names;
+    static const std::regex pair(R"(could not link ([^ ]+) to ([^ ,]+))");
+    if (!bin || !GST_IS_BIN(bin) || !std::regex_search(message, names, pair)) return;
+    auto* from = gst_bin_get_by_name(GST_BIN(bin), names[1].str().c_str());
+    auto* to = gst_bin_get_by_name(GST_BIN(bin), names[2].str().c_str());
+    auto* output = from ? gst_element_get_static_pad(from, "src") : nullptr;
+    auto* input = to ? gst_element_get_static_pad(to, "sink") : nullptr;
+    if (output && input) reportCaps(output, input, true);
+    if (input) gst_object_unref(input);
+    if (output) gst_object_unref(output);
+    if (from) gst_object_unref(from);
+    if (to) gst_object_unref(to);
+}
+
+gboolean inspectLink(::GstElement*, GstPad* output, gpointer) {
+    auto* peer = gst_pad_get_peer(output);
+    if (peer) {
+        reportCaps(output, peer, false);
+        gst_object_unref(peer);
+    }
+    return TRUE;
+}
+
+void reportNegotiationFailure(::GstElement* bin) {
+    auto* iter = gst_bin_iterate_recurse(GST_BIN(bin));
+    GValue item = G_VALUE_INIT;
+    for (;;) {
+        auto status = gst_iterator_next(iter, &item);
+        if (status == GST_ITERATOR_RESYNC) {
+            gst_iterator_resync(iter);
+            continue;
+        }
+        if (status != GST_ITERATOR_OK) break;
+        gst_element_foreach_src_pad(GST_ELEMENT(g_value_get_object(&item)), inspectLink, nullptr);
+        g_value_reset(&item);
+    }
+    if (G_IS_VALUE(&item)) g_value_unset(&item);
+    gst_iterator_free(iter);
+}
+} // namespace
 
 Pipeline::Pipeline() = default;
 
 Pipeline::~Pipeline() {
+    // A failed component load can destroy a partly configured pipeline.
+    if (setup_count_ && !torn_down_) teardown();
     if (gst_pipeline_) {
         gst_element_set_state(gst_pipeline_, GST_STATE_NULL);
         gst_object_unref(gst_pipeline_);
@@ -40,6 +118,36 @@ GstElement* Pipeline::getGstElement(const std::string& name) const {
     return gst_bin_get_by_name(GST_BIN(gst_pipeline_), name.c_str());
 }
 
+guint Pipeline::addFrameContext(std::shared_ptr<FrameContext> context) {
+    frame_contexts_.push_back(std::move(context));
+    return frame_contexts_.size();
+}
+
+void Pipeline::bindFrameContexts(::GstElement* root, const detail::FrameContexts& contexts) {
+    if (contexts.empty()) return;
+    auto bind = [](const GValue* value, gpointer data) {
+        auto& entries = *static_cast<const detail::FrameContexts*>(data);
+        auto* object = G_OBJECT(g_value_get_object(value));
+        guint id = GPOINTER_TO_UINT(g_object_get_data(object, detail::frame_instance_key));
+        if (id && id <= entries.size()) {
+            auto* ref = new std::shared_ptr<FrameContext>(entries[id - 1]);
+            g_object_set_data_full(object, detail::frame_context_key, ref,
+                [](gpointer p) { delete static_cast<std::shared_ptr<FrameContext>*>(p); });
+        }
+    };
+    GValue value = G_VALUE_INIT;
+    g_value_init(&value, GST_TYPE_ELEMENT);
+    g_value_set_object(&value, root);
+    bind(&value, const_cast<detail::FrameContexts*>(&contexts));
+    g_value_unset(&value);
+    if (GST_IS_BIN(root)) {
+        auto* iter = gst_bin_iterate_recurse(GST_BIN(root));
+        while (gst_iterator_foreach(iter, bind, const_cast<detail::FrameContexts*>(&contexts)) == GST_ITERATOR_RESYNC)
+            gst_iterator_resync(iter);
+        gst_iterator_free(iter);
+    }
+}
+
 void Pipeline::build() {
     auto& log = LockFreeLogger::getInstance();
 
@@ -60,12 +168,17 @@ void Pipeline::build() {
     gst_pipeline_ = gst_parse_launch(gst_string_.c_str(), &err);
     if (!gst_pipeline_ || err) {
         std::string msg = err ? err->message : "unknown error";
+        if (err && err->domain == GST_PARSE_ERROR && err->code == GST_PARSE_ERROR_LINK)
+            reportLinkFailure(gst_pipeline_, msg);
         if (err) g_error_free(err);
         throw std::runtime_error("Failed to parse GST pipeline: " + msg);
     }
 
-    for (auto& element : elements_)
+    bindFrameContexts(gst_pipeline_, frame_contexts_);
+    for (auto& element : elements_) {
+        ++setup_count_;
         element->setup(this);
+    }
 }
 
 void Pipeline::run() {
@@ -99,6 +212,7 @@ void Pipeline::start() {
         throw std::runtime_error("Failed to set pipeline to PLAYING");
 
     LockFreeLogger::getInstance().info("pipeline", "Pipeline running");
+    playing_ = true;
     running_ = true;
 }
 
@@ -131,10 +245,27 @@ void Pipeline::teardown() {
     if (torn_down_) return;
     torn_down_ = true;
 
+    if (has_recording_ && playing_ && !failed_ && !received_eos_) {
+        // The GLib loop is stopped, so consume the completion message here.
+        auto* bus = gst_element_get_bus(gst_pipeline_);
+        GstMessage* done = nullptr;
+        if (gst_element_send_event(gst_pipeline_, gst_event_new_eos()))
+            done = gst_bus_timed_pop_filtered(bus, 5 * GST_SECOND,
+                static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+        if (done) {
+            onBusMessage(bus, done, this);
+            gst_message_unref(done);
+        } else {
+            failed_ = true;
+            LockFreeLogger::getInstance().error("pipeline", "MKV recording did not finish before shutdown");
+        }
+        gst_object_unref(bus);
+    }
+
     gst_element_set_state(gst_pipeline_, GST_STATE_NULL);
 
-    for (auto it = elements_.rbegin(); it != elements_.rend(); ++it)
-        (*it)->bringdown(this);
+    while (setup_count_)
+        elements_[--setup_count_]->bringdown(this);
 
     LockFreeLogger::getInstance().info("pipeline", "Pipeline stopped");
 }
@@ -217,9 +348,9 @@ void Pipeline::validateCaps() {
             std::string msg = fmt::format(
                 "Caps mismatch between '{}' (outputs {}) and '{}' (expects {}). "
                 "Add AutoVideoConverterElement() between them.",
-                prev.name, pixelFormatName(prev.output_caps.format),
-                curr.name, pixelFormatName(curr.input_caps.format));
-            log.error("pipeline", msg);
+                prev.name, prev.output_caps.toGstCapsString(),
+                curr.name, curr.input_caps.toGstCapsString());
+            log.warn("pipeline", msg);
             throw std::runtime_error(msg);
         }
     }
@@ -252,12 +383,16 @@ gboolean Pipeline::onBusMessage(GstBus*, GstMessage* msg, gpointer data) {
             gst_message_parse_error(msg, &err, &dbg);
             log.error("pipeline", fmt::format("GST error: {} ({})",
                 err ? err->message : "?", dbg ? dbg : ""));
+            self->failed_ = true;
+            if (dbg && g_strrstr(dbg, "not-negotiated"))
+                reportNegotiationFailure(self->gst_pipeline_);
             if (err) g_error_free(err);
             if (dbg) g_free(dbg);
             self->stop();
             break;
         }
         case GST_MESSAGE_EOS:
+            self->received_eos_ = true;
             log.info("pipeline", "GST EOS");
             self->stop();
             break;

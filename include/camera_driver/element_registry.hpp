@@ -14,27 +14,27 @@ using ElementFactory = std::function<std::shared_ptr<PipelineElement>(const YAML
 
 class ElementRegistry {
 public:
+    using ScopedFactory = std::function<std::shared_ptr<PipelineElement>(const YAML::Node&, const ElementRegistry&)>;
+
     static ElementRegistry& instance() {
         static ElementRegistry reg;
         return reg;
     }
 
     void registerElement(const std::string& type_name, ElementFactory factory) {
+        registerElement(type_name, [factory = std::move(factory)](const YAML::Node& cfg, const ElementRegistry&) {
+            return factory(cfg);
+        });
+    }
+
+    void registerElement(const std::string& type_name, ScopedFactory factory) {
         factories_[type_name] = std::move(factory);
     }
 
-    std::shared_ptr<PipelineElement> create(const std::string& type, const YAML::Node& cfg) const {
-        auto it = factories_.find(type);
-        if (it == factories_.end()) {
-            std::string known;
-            for (auto& [k, _] : factories_) known += " " + k;
-            throw std::runtime_error("Unknown element type '" + type + "'. Known types:" + known);
-        }
-        return it->second(cfg);
-    }
+    std::shared_ptr<PipelineElement> create(const std::string& type, const YAML::Node& cfg) const;
 
 private:
-    std::unordered_map<std::string, ElementFactory> factories_;
+    std::unordered_map<std::string, ScopedFactory> factories_;
 };
 
 } // namespace camera_driver

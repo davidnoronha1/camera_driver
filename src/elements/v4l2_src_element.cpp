@@ -265,7 +265,7 @@ V4L2SrcElement::V4L2SrcElement(std::vector<SelectionCriterion> criteria,
         seg.output_caps.fps_num = actual_fps;
         seg.output_caps.fps_den = 1;
 
-        // Store available formats in ctx so OptimizedConverter can see them
+        // Store available formats in ctx so OVideoResizeConvert can see them
         // (we return them as part of the resolved segment metadata)
         const_cast<PipelineContext&>(ctx).v4l2_formats = formats;
 

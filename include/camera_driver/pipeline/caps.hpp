@@ -20,6 +20,8 @@ enum class PixelFormat {
     BayerBGGR,
     BayerGRBG,
     BayerGBRG,
+    GRAY8,
+    BGRA,
 };
 
 struct Caps {
@@ -50,6 +52,8 @@ inline std::string pixelFormatName(PixelFormat f) {
         case PixelFormat::RGB:      return "RGB";
         case PixelFormat::BGR:      return "BGR";
         case PixelFormat::RGBA:     return "RGBA";
+        case PixelFormat::BGRA:     return "BGRA";
+        case PixelFormat::GRAY8:    return "GRAY8";
         case PixelFormat::MJPEG:    return "MJPEG";
         case PixelFormat::H264:     return "H264";
         case PixelFormat::H264_NVMM: return "H264(NVMM)";
@@ -63,10 +67,13 @@ inline std::string pixelFormatName(PixelFormat f) {
 
 inline PixelFormat pixelFormatFromString(const std::string& s) {
     if (s == "YUYV")     return PixelFormat::YUYV;
+    if (s == "NV12_NVMM") return PixelFormat::NV12_NVMM;
     if (s == "NV12")     return PixelFormat::NV12;
     if (s == "I420")     return PixelFormat::I420;
     if (s == "RGB")      return PixelFormat::RGB;
     if (s == "BGR")      return PixelFormat::BGR;
+    if (s == "GRAY8")    return PixelFormat::GRAY8;
+    if (s == "BGRA")     return PixelFormat::BGRA;
     if (s == "RGBA")     return PixelFormat::RGBA;
     if (s == "MJPEG")    return PixelFormat::MJPEG;
     if (s == "H264")     return PixelFormat::H264;
@@ -109,6 +116,10 @@ inline std::string Caps::toGstCapsString() const {
             break;
         case PixelFormat::BGR:
             base = "video/x-raw,format=BGR";
+            break;
+        case PixelFormat::BGRA:
+        case PixelFormat::GRAY8:
+            base = "video/x-raw,format=" + pixelFormatName(format);
             break;
         case PixelFormat::RGBA:
             base = "video/x-raw,format=RGBA";

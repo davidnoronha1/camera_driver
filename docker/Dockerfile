@@ -21,9 +21,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # fmt + yaml-cpp
     libfmt-dev \
     libyaml-cpp-dev \
-    # mcap's lz4/zstd deps
-    liblz4-dev \
-    libzstd-dev \
     # V4L2 userspace tools (v4l2-ctl, v4l2-compliance)
     v4l-utils \
     # X11 client libs for DisplayPublisher (fpsdisplaysink)
@@ -33,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Software H264 encode/decode fallback (x264enc / avdec_h264, via
 # gstreamer1.0-libav above) for when no NVIDIA GPU is present or its hw
 # encoder/decoder can't handle a given stream — see hw_detect.hpp. Without
-# these, OptimizedConverter and MkvPlaybackElement have nothing to fall
+# these, OVideoResizeConvert and MkvPlaybackElement have nothing to fall
 # back to but an error.
 #
 # The base DeepStream image ships several codec libraries already marked
@@ -56,7 +53,7 @@ RUN apt-get install -y --reinstall --no-install-recommends \
     && ldconfig
 
 # DeepStream ships libcudart/libcuda but not the CUDA dev headers
-# (cuda.h, cuda_runtime.h) or nvcc needed to build NvCUDAPublisher. cuda-nvcc
+# (cuda.h, cuda_runtime.h) or nvcc needed to build NvCUDACallback. cuda-nvcc
 # is small (~30MB) and is what CMake's FindCUDAToolkit uses to locate the
 # toolkit — without it, CUDAToolkit_ROOT alone isn't enough for it to
 # succeed. Install these matching whatever CUDA version is already baked

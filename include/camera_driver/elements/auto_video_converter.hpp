@@ -14,8 +14,6 @@ class AutoVideoConverterElement : public UnresolvedSegment {
 public:
     explicit AutoVideoConverterElement(PixelFormat target = PixelFormat::Unknown);
 
-    void setup(Pipeline* parent) override;
-
 private:
     PixelFormat target_;
 };

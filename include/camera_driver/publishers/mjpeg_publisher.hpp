@@ -14,7 +14,7 @@
 namespace camera_driver {
 
 // HTTP multipart MJPEG streaming server. Wraps a GStreamer appsink.
-// Requires MJPEG input; upstream elements (e.g. OptimizedConverter) must
+// Requires MJPEG input; upstream elements (e.g. OVideoResizeConvert) must
 // encode to JPEG (jpegenc/nvjpegenc) before this publisher.
 //
 // GET /calibration serves the pipeline-level scratchpad's camera metadata

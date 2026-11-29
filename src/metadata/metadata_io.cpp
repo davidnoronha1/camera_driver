@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
+#include <fstream>
+#include <yaml-cpp/yaml.h>
 
 namespace camera_driver::metadata_io {
 
@@ -81,19 +83,57 @@ void writeImageWithMetadata(const std::vector<uint8_t>& jpeg_bytes,
     if (pending_error) std::rethrow_exception(pending_error);
 }
 
-std::optional<CameraMetadata> readMetadataFromFile(const std::string& path) {
-    bool is_jpeg = hasExtension(path, ".jpg") || hasExtension(path, ".jpeg");
-    std::string desc = is_jpeg
-        ? fmt::format("filesrc location={} ! jpegparse ! fakesink", path)
-        : fmt::format("filesrc location={} ! matroskademux name=demux demux. ! fakesink", path);
+std::string readMetadataYaml(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot open metadata file: " + path);
+    std::string yaml{std::istreambuf_iterator<char>(file), {}};
+    if (!YAML::Load(yaml).IsMap()) throw std::runtime_error("Expected a metadata mapping in " + path);
+    return yaml;
+}
 
+std::string readCalibrationYaml(const std::string& path) {
+    std::string yaml = readMetadataYaml(path);
+    const auto document = YAML::Load(yaml);
+    if (document["calibration"]) return yaml;
+    YAML::Node wrapped;
+    wrapped["calibration"] = document;
+    return YAML::Dump(wrapped);
+}
+
+std::string recordingComment(const Scratchpad::Entries& entries) {
+    auto camera = entries.find(Scratchpad::kCameraMetadataKey);
+    if (entries.size() == 1 && camera != entries.end() &&
+        g_utf8_validate(camera->second.data(), camera->second.size(), nullptr))
+        return "camera-metadata=" + camera->second;
+    YAML::Node document(YAML::NodeType::Sequence);
+    auto encode = [](const std::string& bytes) {
+        return YAML::Binary(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+    };
+    for (const auto& [key, value] : entries) {
+        YAML::Node entry;
+        entry.push_back(encode(key));
+        entry.push_back(encode(value));
+        document.push_back(entry);
+    }
+    return "camera-driver-scratchpad-v1=" + YAML::Dump(document);
+}
+
+RecordingInfo readRecordingInfo(const std::string& path) {
+    bool is_jpeg = hasExtension(path, ".jpg") || hasExtension(path, ".jpeg");
+    const char* desc = is_jpeg
+        ? "filesrc name=input ! jpegparse ! fakesink name=probe"
+        : "filesrc name=input ! matroskademux name=demux demux.video_0 ! fakesink name=probe";
     GError* err = nullptr;
-    GstElement* pipeline = gst_parse_launch(desc.c_str(), &err);
-    if (!pipeline) {
+    GstElement* pipeline = gst_parse_launch(desc, &err);
+    if (!pipeline || err) {
         std::string msg = err ? err->message : "unknown error";
-        if (err) g_error_free(err);
+        g_clear_error(&err);
+        if (pipeline) gst_object_unref(pipeline);
         throw std::runtime_error("metadata_io: failed to build read pipeline: " + msg);
     }
+    auto* input = gst_bin_get_by_name(GST_BIN(pipeline), "input");
+    g_object_set(input, "location", path.c_str(), nullptr);
+    gst_object_unref(input);
 
     GstBus* bus = gst_element_get_bus(pipeline);
     gst_element_set_state(pipeline, GST_STATE_PAUSED);
@@ -112,7 +152,8 @@ std::optional<CameraMetadata> readMetadataFromFile(const std::string& path) {
                 GstTagList* tags = nullptr;
                 gst_message_parse_tag(msg, &tags);
                 gchar* value = nullptr;
-                if (!comment && gst_tag_list_get_string(tags, GST_TAG_COMMENT, &value) && value) {
+                if (gst_tag_list_get_string(tags, GST_TAG_COMMENT, &value) && value &&
+                    (g_str_has_prefix(value, "camera-metadata=") || g_str_has_prefix(value, "camera-driver-scratchpad-v1="))) {
                     comment = value;
                 }
                 if (value) g_free(value);
@@ -133,15 +174,45 @@ std::optional<CameraMetadata> readMetadataFromFile(const std::string& path) {
         gst_message_unref(msg);
     }
 
+    RecordingInfo info;
+    auto* probe = gst_bin_get_by_name(GST_BIN(pipeline), "probe");
+    auto* pad = gst_element_get_static_pad(probe, "sink");
+    if (auto* caps = gst_pad_get_current_caps(pad)) {
+        info.media_type = gst_structure_get_name(gst_caps_get_structure(caps, 0));
+        gst_caps_unref(caps);
+    }
+    gst_object_unref(pad);
+    gst_object_unref(probe);
     gst_element_set_state(pipeline, GST_STATE_NULL);
     gst_object_unref(bus);
     gst_object_unref(pipeline);
 
     if (pending_error) std::rethrow_exception(pending_error);
 
-    const std::string prefix = "camera-metadata=";
-    if (!comment || comment->rfind(prefix, 0) != 0) return std::nullopt;
-    return CameraMetadata::fromYaml(comment->substr(prefix.size()));
+    if (!comment) return info;
+    const std::string camera_prefix = "camera-metadata=";
+    if (comment->starts_with(camera_prefix)) {
+        info.metadata[Scratchpad::kCameraMetadataKey] = comment->substr(camera_prefix.size());
+    } else {
+        auto entries = YAML::Load(comment->substr(sizeof("camera-driver-scratchpad-v1=") - 1));
+        if (!entries.IsSequence()) throw std::runtime_error("Invalid MKV scratchpad metadata");
+        auto decode = [](const YAML::Node& node) {
+            auto bytes = node.as<YAML::Binary>();
+            return bytes.size() ? std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()) : std::string{};
+        };
+        for (const auto& entry : entries) {
+            if (!entry.IsSequence() || entry.size() != 2) throw std::runtime_error("Invalid MKV metadata entry");
+            info.metadata.emplace(decode(entry[0]), decode(entry[1]));
+        }
+    }
+    return info;
+}
+
+std::optional<CameraMetadata> readMetadataFromFile(const std::string& path) {
+    auto entries = readRecordingInfo(path).metadata;
+    auto camera = entries.find(Scratchpad::kCameraMetadataKey);
+    if (camera == entries.end()) return std::nullopt;
+    return CameraMetadata::fromYaml(camera->second);
 }
 
 } // namespace camera_driver::metadata_io

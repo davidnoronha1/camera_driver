@@ -1,0 +1,17 @@
+plugins:
+  - "$<TARGET_FILE:FramePluginCheck>"
+  - "$<TARGET_FILE:CFrameCheck>"
+elements:
+  - type: videotestsrc
+    properties: {num-buffers: 1}
+  - type: FramePluginCheck
+  - type: FramePluginCheck
+    settings: {bypass: true, value: 71}
+  - type: MuxElement
+    branches:
+      - - type: FramePluginCheck
+          settings: {previous: 23, value: 42}
+        - type: FramePluginCheck
+          settings: {previous: 42}
+        - type: CFrameCheck
+          settings: {expected: 23}

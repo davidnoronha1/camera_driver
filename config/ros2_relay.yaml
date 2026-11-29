@@ -1,0 +1,12 @@
+pipeline:
+  type: Pipeline
+
+elements:
+  - type: ROS2Source
+    topic: /camera/image_raw
+    transport: raw
+  - type: AutoVideoConverterElement
+    target: RGB
+  - type: ROS2Publisher
+    topic: /preview
+    frame_id: camera

@@ -11,9 +11,8 @@ namespace iox::popo { class UntypedPublisher; }
 namespace camera_driver {
 
 // Publishes the incoming raw video stream onto an iceoryx channel as plain
-// IceOryxFrame PODs (memcpy into a shared-memory loan — no MCAP, no
-// serialization). A sink element — plugs into MuxElement branches exactly
-// like CustomPublisher, which this is modeled on.
+// IceOryxFrame PODs copied into shared-memory loans. This sink can be used
+// in a MuxElement branch like CustomPublisher.
 //
 // `topic` is a "Service/Instance/Event" string (e.g. "Orbbec/Camera/Frame"),
 // split into the 3-part iceoryx ServiceDescription.

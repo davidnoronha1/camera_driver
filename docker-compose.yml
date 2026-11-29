@@ -71,7 +71,7 @@ services:
   # No NVIDIA GPU reservation and no DeepStream base image — plain Docker
   # only. Use on hosts without an NVIDIA GPU/driver/container-toolkit; builds
   # with CAMERA_DRIVER_WITH_CUDA=OFF (x264enc/qsvh264enc fallback only, no
-  # NvCUDAPublisher/InferServerElement). See docker/Dockerfile.nogpu.
+  # NvCUDACallback/InferServerElement). See docker/Dockerfile.nogpu.
   camera_driver_nogpu:
     image: ghcr.io/davidnoronha1/camera_driver:nogpu
     build:

@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GPU: NVIDIA DeepStream base (nvh264enc/nvjpegenc/NvCUDAPublisher).
+          # GPU: NVIDIA DeepStream base (nvh264enc/nvjpegenc/NvCUDACallback).
           - name: gpu
             dockerfile: docker/Dockerfile
             tag: dev

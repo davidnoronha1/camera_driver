@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../pipeline/segment.hpp"
-#include "optimized_video_resize.hpp"
 #include <optional>
 #include <vector>
 
@@ -11,14 +10,16 @@ namespace camera_driver {
 // Picks the best GST conversion/encoding path based on detected hardware.
 // Requests optimal input format from upstream (V4L2SrcElement synergy).
 // Always an UnresolvedSegment — resolved at Pipeline::build() time.
-class OptimizedConverter : public UnresolvedSegment {
+class OVideoResizeConvert : public UnresolvedSegment {
 public:
+    struct Size { int width; int height; };
+
     // desired_outputs: target formats in preference order (first = most preferred).
     // resize: optional hint to fold a resize into the same hardware step.
     // quality: JPEG/MJPEG encode quality (1-100).
     // bitrate_kbps: H.264 target bitrate in kbps (0 = encoder default).
-    OptimizedConverter(std::vector<PixelFormat> desired_outputs,
-                       std::optional<OptimizedVideoResize> resize = std::nullopt,
+    OVideoResizeConvert(std::vector<PixelFormat> desired_outputs = {},
+                       std::optional<Size> resize = std::nullopt,
                        int quality = 85,
                        int bitrate_kbps = 0,
                        std::vector<std::string> encoder_preferences = {});
@@ -27,17 +28,17 @@ public:
 
 private:
     std::vector<PixelFormat> desired_outputs_;
-    std::optional<OptimizedVideoResize> resize_;
+    std::optional<Size> resize_;
     int quality_;
     int bitrate_kbps_;
     std::vector<std::string> encoder_preferences_;
 
     static ResolvedSegment buildH264Path(PixelFormat input, const PipelineContext& ctx,
-                                         int bitrate_kbps, const std::optional<OptimizedVideoResize>& resize,
+                                         int bitrate_kbps, const std::optional<Size>& resize,
                                          const std::vector<std::string>& encoder_prefs);
     static ResolvedSegment buildMJPEGPath(PixelFormat input, const PipelineContext& ctx,
-                                          int quality, const std::optional<OptimizedVideoResize>& resize);
-    static std::string resizeStr(const OptimizedVideoResize& r);
+                                          int quality, const std::optional<Size>& resize);
+    static std::string resizeStr(const Size& r);
 };
 
 } // namespace camera_driver

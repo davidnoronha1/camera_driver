@@ -4,7 +4,9 @@
 
 #include "../pipeline/pipeline_element.hpp"
 #include <gst/app/gstappsink.h>
+#ifdef CAMERA_DRIVER_WITH_IMAGE_TRANSPORT
 #include <image_transport/image_transport.hpp>
+#endif
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <string>
@@ -21,7 +23,7 @@ public:
                   std::string topic,
                   std::string transport    = "raw",
                   std::string camera_info_url = "",
-                  std::string frame_id     = "camera");
+                  std::string frame_id     = "");
 
     void setup(Pipeline* parent) override;
     void bringdown(Pipeline* parent) override;
@@ -45,7 +47,11 @@ private:
     std::string gst_string_;
 
     GstAppSink* appsink_ = nullptr;
+#ifdef CAMERA_DRIVER_WITH_IMAGE_TRANSPORT
     image_transport::Publisher image_pub_;
+#else
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub_;
+#endif
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr info_pub_;
     std::shared_ptr<camera_info_manager::CameraInfoManager> cim_;
 

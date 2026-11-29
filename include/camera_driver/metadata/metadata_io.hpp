@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera_metadata.hpp"
+#include "../scratchpad.hpp"
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,6 +16,19 @@ namespace camera_driver::metadata_io {
 void writeImageWithMetadata(const std::vector<uint8_t>& jpeg_bytes,
                              const std::string& path,
                              const CameraMetadata& metadata);
+
+struct RecordingInfo {
+    Scratchpad::Entries metadata;
+    std::string media_type;
+};
+
+// A single Matroska COMMENT carries the recording-wide snapshot. Keys and
+// values are opaque bytes. A camera-only recording retains the legacy tag.
+std::string recordingComment(const Scratchpad::Entries& entries);
+RecordingInfo readRecordingInfo(const std::string& path);
+
+std::string readMetadataYaml(const std::string& path);
+std::string readCalibrationYaml(const std::string& path);
 
 // Reads CameraMetadata back from an .mkv (written by MkvRecorderElement) or
 // .jpg/.jpeg (written by writeImageWithMetadata) file, dispatched by

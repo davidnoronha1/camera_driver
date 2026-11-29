@@ -1,20 +1,19 @@
 #include "camera_driver/pipelines/yaml_pipeline.hpp"
 #include "camera_driver/element_registry.hpp"
 #include "camera_driver/lflogger.hpp"
-#include "camera_driver/metadata/camera_metadata.hpp"
+#include "camera_driver/metadata/metadata_io.hpp"
 
 #ifdef CAMERA_DRIVER_WITH_RTSP
 #include "camera_driver/pipelines/rtsp_pipeline.hpp"
 #endif
 
 #include <fmt/format.h>
-#include <fstream>
-#include <sstream>
+#include <filesystem>
 #include <stdexcept>
 
 namespace camera_driver {
 
-std::unique_ptr<Pipeline> YAMLPipeline::fromFile(const std::string& path) {
+std::unique_ptr<Pipeline> YAMLPipeline::fromFile(const std::string& path, const ElementRegistry& registry) {
     auto& log = LockFreeLogger::getInstance();
     log.info("yaml_pipeline", "Loading pipeline from: " + path);
 
@@ -23,6 +22,25 @@ std::unique_ptr<Pipeline> YAMLPipeline::fromFile(const std::string& path) {
         root = YAML::LoadFile(path);
     } catch (const std::exception& e) {
         throw std::runtime_error("YAMLPipeline: cannot parse '" + path + "': " + e.what());
+    }
+
+    const auto plugins = root["plugins"];
+    if (plugins) {
+        if (!plugins.IsSequence()) throw std::runtime_error("Expected 'plugins' to be a list of library paths");
+        for (const auto& entry : plugins) {
+            if (!entry.IsScalar() || entry.Scalar().empty())
+                throw std::runtime_error("Each plugin must have a nonempty library path");
+            const auto library = std::filesystem::absolute(
+                std::filesystem::path(path).parent_path() / entry.Scalar());
+            GError* error = nullptr;
+            GstPlugin* plugin = gst_plugin_load_file(library.string().c_str(), &error);
+            if (!plugin) {
+                std::string message = error ? error->message : "unknown loader error";
+                g_clear_error(&error);
+                throw std::runtime_error("Could not load plugin " + library.string() + ": " + message);
+            }
+            gst_object_unref(plugin); // The GStreamer registry retains the plugin.
+        }
     }
 
     // Determine pipeline type
@@ -52,17 +70,13 @@ std::unique_ptr<Pipeline> YAMLPipeline::fromFile(const std::string& path) {
     // sink pulls from via Pipeline::scratchpad() (Scratchpad::kCameraMetadataKey)
     // — no per-element metadata_file/calibration_file wiring needed.
     if (root["pipeline"] && (root["pipeline"]["metadata_file"] || root["pipeline"]["calibration_file"])) {
-        CameraMetadata metadata;
+        std::string yaml;
         if (root["pipeline"]["metadata_file"]) {
-            std::ifstream in(root["pipeline"]["metadata_file"].as<std::string>());
-            std::stringstream ss;
-            ss << in.rdbuf();
-            metadata = CameraMetadata::fromYaml(ss.str());
+            yaml = metadata_io::readMetadataYaml(root["pipeline"]["metadata_file"].as<std::string>());
         } else {
-            metadata.calibration = CameraMetadata::calibrationFromYamlFile(
-                root["pipeline"]["calibration_file"].as<std::string>());
+            yaml = metadata_io::readCalibrationYaml(root["pipeline"]["calibration_file"].as<std::string>());
         }
-        pipeline->scratchpad()->set(Scratchpad::kCameraMetadataKey, metadata.toYaml());
+        pipeline->scratchpad()->set(Scratchpad::kCameraMetadataKey, std::move(yaml));
         log.info("yaml_pipeline", "Loaded camera metadata into pipeline scratchpad");
     }
 
@@ -76,7 +90,7 @@ std::unique_ptr<Pipeline> YAMLPipeline::fromFile(const std::string& path) {
 
         std::string el_type = el_node["type"].as<std::string>();
         try {
-            auto el = ElementRegistry::instance().create(el_type, el_node);
+            auto el = registry.create(el_type, el_node);
             pipeline->add(el);
             log.info("yaml_pipeline", "Added element: " + el_type);
         } catch (const std::exception& e) {
@@ -86,18 +100,6 @@ std::unique_ptr<Pipeline> YAMLPipeline::fromFile(const std::string& path) {
     }
 
     return pipeline;
-}
-
-std::shared_ptr<PipelineElement> YAMLPipeline::buildElement(const YAML::Node& node) {
-    std::string type = node["type"].as<std::string>();
-    return ElementRegistry::instance().create(type, node);
-}
-
-std::vector<std::shared_ptr<PipelineElement>> YAMLPipeline::buildElementList(const YAML::Node& list) {
-    std::vector<std::shared_ptr<PipelineElement>> elements;
-    for (const auto& node : list)
-        elements.push_back(buildElement(node));
-    return elements;
 }
 
 } // namespace camera_driver

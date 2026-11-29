@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <stdexcept>
 
 namespace camera_driver_demo {
 
@@ -25,7 +26,7 @@ __global__ void redTintKernel(uint8_t* uv, size_t pitch, int row_bytes, int heig
 
 } // namespace
 
-void applyRedTint(const camera_driver::CudaFrame& frame, float alpha) {
+void applyRedTint(const camera_driver::CudaFrame& frame) {
     using camera_driver::PixelFormat;
     if (frame.format != PixelFormat::NV12 || frame.planes.size() != 2) return;
 
@@ -34,7 +35,10 @@ void applyRedTint(const camera_driver::CudaFrame& frame, float alpha) {
 
     dim3 block(16, 16);
     dim3 grid((uv.width / 2 + block.x - 1) / block.x, (uv.height + block.y - 1) / block.y);
-    redTintKernel<<<grid, block>>>(reinterpret_cast<uint8_t*>(uv.ptr), uv.pitch, uv.width, uv.height, alpha);
+    redTintKernel<<<grid, block>>>(reinterpret_cast<uint8_t*>(uv.ptr), uv.pitch, uv.width, uv.height, 0.6f);
+    auto status = cudaGetLastError();
+    if (status == cudaSuccess) status = cudaStreamSynchronize(nullptr);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
 } // namespace camera_driver_demo

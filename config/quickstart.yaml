@@ -1,0 +1,17 @@
+pipeline:
+  type: Pipeline
+
+elements:
+  - type: GstElement
+    element: videotestsrc
+    properties:
+      pattern: ball
+      num-buffers: 1
+  - type: AutoVideoConverterElement
+    target: I420
+  - type: GstElement
+    element: jpegenc
+  - type: GstElement
+    element: filesink
+    properties:
+      location: preview.jpg

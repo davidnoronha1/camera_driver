@@ -87,20 +87,28 @@ void MuxElement::setup(Pipeline* parent) {
     // For MuxElement, buildBranches() is called by Pipeline::assemblePipeline() override
     // Each branch element gets setup() called too
     for (auto& branch : branches_)
-        for (auto& el : branch)
+        for (auto& el : branch) {
+            configured_.push_back(el.get());
             el->setup(parent);
+        }
+}
+
+void MuxElement::bringdown(Pipeline* parent) {
+    for (auto it = configured_.rbegin(); it != configured_.rend(); ++it)
+        (*it)->bringdown(parent);
+    configured_.clear();
 }
 
 } // namespace camera_driver
 
-REGISTER_PIPELINE_ELEMENT(MuxElement, [](const YAML::Node& cfg) {
+REGISTER_PIPELINE_ELEMENT(MuxElement, [](const YAML::Node& cfg, const camera_driver::ElementRegistry& registry) {
     auto mux = std::make_shared<camera_driver::MuxElement>();
     if (cfg["branches"] && cfg["branches"].IsSequence()) {
         for (const auto& branch_node : cfg["branches"]) {
             std::vector<std::shared_ptr<camera_driver::PipelineElement>> branch;
             for (const auto& el_node : branch_node) {
                 std::string type = el_node["type"].as<std::string>();
-                branch.push_back(camera_driver::ElementRegistry::instance().create(type, el_node));
+                branch.push_back(registry.create(type, el_node));
             }
             mux->addBranch(std::move(branch));
         }

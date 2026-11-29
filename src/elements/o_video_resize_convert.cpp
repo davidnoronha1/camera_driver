@@ -1,4 +1,4 @@
-#include "camera_driver/elements/optimized_converter.hpp"
+#include "camera_driver/elements/o_video_resize_convert.hpp"
 #include "camera_driver/element_registry.hpp"
 #include "camera_driver/lflogger.hpp"
 #include <atomic>
@@ -11,20 +11,20 @@ namespace {
 static std::atomic<int> g_conv_id{0};
 } // namespace
 
-std::string OptimizedConverter::resizeStr(const OptimizedVideoResize &r) {
-  if (r.width <= 0 || r.height <= 0)
-    return "";
+std::string OVideoResizeConvert::resizeStr(const OVideoResizeConvert::Size &r) {
   return fmt::format(",width={},height={}", r.width, r.height);
 }
 
-OptimizedConverter::OptimizedConverter(
+OVideoResizeConvert::OVideoResizeConvert(
     std::vector<PixelFormat> desired_outputs,
-    std::optional<OptimizedVideoResize> resize, int quality, int bitrate_kbps,
+    std::optional<OVideoResizeConvert::Size> resize, int quality, int bitrate_kbps,
     std::vector<std::string> encoder_preferences)
     : UnresolvedSegment("opt_conv_" + std::to_string(g_conv_id++), {}),
       desired_outputs_(std::move(desired_outputs)), resize_(resize),
       quality_(quality), bitrate_kbps_(bitrate_kbps),
       encoder_preferences_(std::move(encoder_preferences)) {
+  if (resize_ && (resize_->width <= 0 || resize_->height <= 0))
+    throw std::invalid_argument("OVideoResizeConvert: resize needs positive width and height");
   if (encoder_preferences_.empty()) {
     encoder_preferences_ = {"nvv4l2h264enc", "nvh264enc", "qsvh264enc",
                             "v4l2h264enc", "x264enc"};
@@ -32,11 +32,8 @@ OptimizedConverter::OptimizedConverter(
 
   auto *self = this;
   auto resolver = [self](const PipelineContext &ctx) -> ResolvedSegment {
-    if (self->desired_outputs_.empty())
-      throw std::runtime_error("OptimizedConverter: desired_outputs is empty");
-
-    PixelFormat target = self->desired_outputs_[0]; // highest priority target
     PixelFormat input = ctx.upstream_caps.format;
+    PixelFormat target = self->desired_outputs_.empty() ? input : self->desired_outputs_.front();
 
     auto &log = LockFreeLogger::getInstance();
 
@@ -46,7 +43,6 @@ OptimizedConverter::OptimizedConverter(
       seg.name = self->name_;
       seg.input_caps = ctx.upstream_caps;
       seg.output_caps = ctx.upstream_caps;
-      // MJPEG is already parsed by upstream source
       seg.gst_string = "";
       log.info("opt_conv",
                fmt::format("Passthrough {} → {}", pixelFormatName(input),
@@ -58,22 +54,55 @@ OptimizedConverter::OptimizedConverter(
     seg.name = self->name_;
     seg.input_caps = ctx.upstream_caps;
 
+    std::string decode;
+    if (input == PixelFormat::MJPEG || input == PixelFormat::H264 || input == PixelFormat::H264_NVMM) {
+      decode = input == PixelFormat::MJPEG ? "jpegdec ! " : "h264parse ! decodebin ! ";
+      input = PixelFormat::Unknown;
+    }
     switch (target) {
     case PixelFormat::H264:
     case PixelFormat::H264_NVMM:
       seg = buildH264Path(input, ctx, self->bitrate_kbps_, self->resize_,
                           self->encoder_preferences_);
-      seg.name = self->name_;
       break;
     case PixelFormat::MJPEG:
       seg = buildMJPEGPath(input, ctx, self->quality_, self->resize_);
-      seg.name = self->name_;
       break;
-    default:
-      throw std::runtime_error(
-          fmt::format("OptimizedConverter: unsupported target format {}",
-                      pixelFormatName(target)));
+    default: {
+      Caps filter;
+      filter.format = target;
+      filter.fps_num = 0;
+      if (self->resize_) {
+        filter.width = self->resize_->width;
+        filter.height = self->resize_->height;
+      }
+      std::string caps = filter.toGstCapsString();
+      if (target == PixelFormat::Unknown)
+        caps = "video/x-raw" + (self->resize_ ? resizeStr(*self->resize_) : "");
+      if (caps.starts_with("video/x-bayer"))
+        throw std::runtime_error("OVideoResizeConvert: Bayer resize requires debayering upstream");
+      if (input == PixelFormat::NV12_NVMM || target == PixelFormat::NV12_NVMM) {
+        if (!ctx.hw.has_nvvidconv)
+          throw std::runtime_error("OVideoResizeConvert: NVMM conversion requires nvvidconv");
+        seg.gst_string = ctx.hw.nvvidconv_name + " ! " + caps;
+      } else {
+        if (target != input) seg.gst_string = "videoconvert ! ";
+        if (self->resize_) seg.gst_string += "videoscale ! ";
+        seg.gst_string += caps;
+      }
+      seg.output_caps.format = target;
+      seg.output_caps.is_any = false;
+      break;
     }
+    }
+    seg.gst_string = decode + seg.gst_string;
+    seg.name = self->name_;
+    seg.input_caps = ctx.upstream_caps;
+    seg.output_caps.width = self->resize_ ? self->resize_->width : ctx.upstream_caps.width;
+    seg.output_caps.height = self->resize_ ? self->resize_->height : ctx.upstream_caps.height;
+    seg.output_caps.fps_num = ctx.upstream_caps.fps_num;
+    seg.output_caps.fps_den = ctx.upstream_caps.fps_den;
+    seg.output_caps.is_nvmm = seg.output_caps.format == PixelFormat::NV12_NVMM;
 
     log.info("opt_conv", fmt::format("{} → {} via: {}", pixelFormatName(input),
                                      pixelFormatName(target), seg.gst_string));
@@ -84,9 +113,9 @@ OptimizedConverter::OptimizedConverter(
       UnresolvedSegment(name_, std::move(resolver), preferredInputFormats());
 }
 
-ResolvedSegment OptimizedConverter::buildH264Path(
+ResolvedSegment OVideoResizeConvert::buildH264Path(
     PixelFormat input, const PipelineContext &ctx, int bitrate_kbps,
-    const std::optional<OptimizedVideoResize> &resize,
+    const std::optional<OVideoResizeConvert::Size> &resize,
     const std::vector<std::string> &encoder_prefs) {
   ResolvedSegment seg;
   seg.output_caps.format = PixelFormat::H264;
@@ -125,7 +154,7 @@ ResolvedSegment OptimizedConverter::buildH264Path(
   }
 
   if (chosen_enc.empty()) {
-    throw std::runtime_error("OptimizedConverter: no H264 encoder available "
+    throw std::runtime_error("OVideoResizeConvert: no H264 encoder available "
                              "(install gstreamer1.0-plugins-ugly for x264enc)");
   }
 
@@ -144,10 +173,6 @@ ResolvedSegment OptimizedConverter::buildH264Path(
       conv_step =
           nvc + " ! video/x-raw(memory:NVMM),format=NV12" + resize_s + " ! ";
       break;
-    case PixelFormat::MJPEG:
-      conv_step = "jpegdec ! " + nvc +
-                  " ! video/x-raw(memory:NVMM),format=NV12" + resize_s + " ! ";
-      break;
     default:
       conv_step = "videoconvert ! video/x-raw,format=NV12 ! " + nvc +
                   " ! video/x-raw(memory:NVMM),format=NV12" + resize_s + " ! ";
@@ -155,93 +180,39 @@ ResolvedSegment OptimizedConverter::buildH264Path(
     }
     seg.gst_string = conv_step + "nvv4l2h264enc" + bitrateStr("bitrate");
 
-  } else if (chosen_enc == "nvh264enc") {
-    // Desktop NVIDIA: videoconvert → NV12 → nvh264enc
-    std::string conv_step;
-    switch (input) {
-    case PixelFormat::NV12:
-      conv_step = !resize_s.empty() ? "videoscale ! video/x-raw,format=NV12" +
-                                          resize_s + " ! "
-                                    : "";
-      break;
-    case PixelFormat::MJPEG:
-      conv_step =
-          "jpegdec ! videoconvert ! video/x-raw,format=NV12" + resize_s + " ! ";
-      break;
-    default:
-      conv_step = "videoconvert ! video/x-raw,format=NV12";
-      if (!resize_s.empty())
-        conv_step += ",width=" + std::to_string(resize->width) +
-                     ",height=" + std::to_string(resize->height);
-      conv_step += " ! ";
-      break;
-    }
-    seg.gst_string = conv_step + "nvh264enc" + bitrateStr("bitrate");
-
-  } else if (chosen_enc == "qsvh264enc") {
-    std::string conv_step = (input == PixelFormat::MJPEG) ? "jpegdec ! " : "";
-    conv_step += "videoconvert ! video/x-raw,format=I420";
-    if (!resize_s.empty())
-      conv_step += ",width=" + std::to_string(resize->width) +
-                   ",height=" + std::to_string(resize->height);
-    conv_step += " ! ";
-    seg.gst_string = conv_step + "qsvh264enc" + bitrateStr("bitrate");
-
-  } else if (chosen_enc == "v4l2h264enc") {
-    std::string conv_step = (input == PixelFormat::MJPEG) ? "jpegdec ! " : "";
-    conv_step += "videoconvert ! video/x-raw,format=I420";
-    if (!resize_s.empty())
-      conv_step += ",width=" + std::to_string(resize->width) +
-                   ",height=" + std::to_string(resize->height);
-    conv_step += " ! ";
-    seg.gst_string = conv_step + "v4l2h264enc ! video/x-h264,level=(string)4";
-
-  } else if (chosen_enc == "x264enc") {
-    std::string conv_step = (input == PixelFormat::MJPEG) ? "jpegdec ! " : "";
-    conv_step += "videoconvert ! video/x-raw,format=I420";
-    if (!resize_s.empty())
-      conv_step += ",width=" + std::to_string(resize->width) +
-                   ",height=" + std::to_string(resize->height);
-    conv_step += " ! ";
-    std::string enc = "x264enc tune=zerolatency speed-preset=ultrafast";
-    if (bitrate_kbps > 0)
-      enc += fmt::format(" bitrate={}", bitrate_kbps);
-    seg.gst_string = conv_step + enc;
+  } else {
+    std::string pre;
+    if (input == PixelFormat::NV12_NVMM)
+      pre = ctx.hw.nvvidconv_name + " ! video/x-raw ! ";
+    pre += "videoconvert ! ";
+    if (resize) pre += "videoscale ! ";
+    const bool needs_nv12 = chosen_enc == "nvh264enc" || chosen_enc == "qsvh264enc";
+    pre += std::string("video/x-raw,format=") + (needs_nv12 ? "NV12" : "I420") + resize_s + " ! ";
+    seg.gst_string = pre + chosen_enc;
+    if (chosen_enc == "x264enc") seg.gst_string += " tune=zerolatency speed-preset=ultrafast";
+    if (chosen_enc == "v4l2h264enc") seg.gst_string += " ! video/x-h264,level=(string)4";
+    else seg.gst_string += bitrateStr("bitrate");
   }
 
   return seg;
 }
 
-ResolvedSegment OptimizedConverter::buildMJPEGPath(
+ResolvedSegment OVideoResizeConvert::buildMJPEGPath(
     PixelFormat input, const PipelineContext &ctx, int quality,
-    const std::optional<OptimizedVideoResize> &resize) {
+    const std::optional<OVideoResizeConvert::Size> &resize) {
   ResolvedSegment seg;
   seg.output_caps.format = PixelFormat::MJPEG;
 
   auto resize_s = resize ? resizeStr(*resize) : std::string{};
 
-  if (input == PixelFormat::MJPEG) {
-    // Passthrough — already has framing/parser upstream
-    seg.gst_string = "";
-    return seg;
-  }
-
   std::string pre;
   if (input == PixelFormat::NV12_NVMM && ctx.hw.has_nvvidconv) {
-    const std::string &nvc = ctx.hw.nvvidconv_name;
-    if (ctx.hw.has_nvjpegenc)
-      pre = !resize_s.empty()
-                ? nvc + " ! video/x-raw(memory:NVMM),format=I420" + resize_s +
-                      " ! "
-                : "";
-    else
-      pre = nvc + " ! video/x-raw,format=I420";
+    pre = ctx.hw.nvvidconv_name + (ctx.hw.has_nvjpegenc ? " ! video/x-raw(memory:NVMM)" : " ! video/x-raw");
+    pre += ",format=I420" + resize_s + " ! ";
   } else {
-    pre = "videoconvert ! video/x-raw,format=I420";
-    if (!resize_s.empty())
-      pre += ",width=" + std::to_string(resize->width) +
-             ",height=" + std::to_string(resize->height);
-    pre += " ! ";
+    pre = "videoconvert ! ";
+    if (resize) pre += "videoscale ! ";
+    pre += "video/x-raw,format=I420" + resize_s + " ! ";
   }
 
   if (ctx.hw.has_nvjpegenc) {
@@ -251,13 +222,13 @@ ResolvedSegment OptimizedConverter::buildMJPEGPath(
     seg.gst_string =
         pre + fmt::format("jpegenc quality={} ! jpegparse", quality);
   } else {
-    throw std::runtime_error("OptimizedConverter: no JPEG encoder available");
+    throw std::runtime_error("OVideoResizeConvert: no JPEG encoder available");
   }
 
   return seg;
 }
 
-std::vector<PixelFormat> OptimizedConverter::preferredInputFormats() const {
+std::vector<PixelFormat> OVideoResizeConvert::preferredInputFormats() const {
   if (desired_outputs_.empty())
     return {};
 
@@ -309,16 +280,21 @@ std::vector<PixelFormat> OptimizedConverter::preferredInputFormats() const {
 
 } // namespace camera_driver
 
-REGISTER_PIPELINE_ELEMENT(OptimizedConverter, [](const YAML::Node &cfg) {
+namespace {
+auto makeResizeConvert(const YAML::Node &cfg) {
   std::vector<camera_driver::PixelFormat> outputs;
-  if (cfg["outputs"] && cfg["outputs"].IsSequence())
-    for (auto &f : cfg["outputs"])
-      outputs.push_back(
-          camera_driver::pixelFormatFromString(f.as<std::string>()));
+  if (cfg["outputs"]) {
+    for (const auto& f : cfg["outputs"].as<std::vector<std::string>>()) {
+      auto format = camera_driver::pixelFormatFromString(f);
+      if (format == camera_driver::PixelFormat::Unknown)
+        throw std::invalid_argument("OVideoResizeConvert: unknown output format " + f);
+      outputs.push_back(format);
+    }
+  }
 
-  std::optional<camera_driver::OptimizedVideoResize> resize;
+  std::optional<camera_driver::OVideoResizeConvert::Size> resize;
   if (cfg["resize"])
-    resize = camera_driver::OptimizedVideoResize{
+    resize = camera_driver::OVideoResizeConvert::Size{
         cfg["resize"]["width"].as<int>(0), cfg["resize"]["height"].as<int>(0)};
 
   std::vector<std::string> encoders;
@@ -328,7 +304,12 @@ REGISTER_PIPELINE_ELEMENT(OptimizedConverter, [](const YAML::Node &cfg) {
     }
   }
 
-  return std::make_shared<camera_driver::OptimizedConverter>(
+  return std::make_shared<camera_driver::OVideoResizeConvert>(
       outputs, resize, cfg["quality"].as<int>(85),
       cfg["bitrate_kbps"].as<int>(0), encoders);
-});
+}
+} // namespace
+
+REGISTER_PIPELINE_ELEMENT(OVideoResizeConvert, makeResizeConvert);
+// Existing YAML pipelines use the original converter name.
+REGISTER_PIPELINE_ELEMENT(OptimizedConverter, makeResizeConvert);
